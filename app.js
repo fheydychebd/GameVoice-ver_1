@@ -17,7 +17,7 @@ const filterMode = document.querySelector("#filterMode");
 const hint = document.querySelector("#previewHint");
 
 let stream = null, worker = null, running = false, timer = null, busy = false;
-let lastSpoken = "", candidate = "", candidateCount = 0, lastSpeechAt = 0;
+let lastSpoken = "", candidate = "", candidateCount = 0, lastSpeechAt = 0, voiceUnlocked = false;
 let roi = { x: 0.05, y: 0.72, w: 0.90, h: 0.20 };
 let drag = null, wakeLock = null;
 
@@ -85,6 +85,9 @@ async function startCamera() {
     video.srcObject=stream;
     await video.play();
     hint.style.display="none";
+    if (video.videoWidth && video.videoHeight && video.videoWidth < video.videoHeight) {
+      setStatus("Поверни iPhone горизонтально");
+    }
     startBtn.disabled=true;readBtn.disabled=false;stopBtn.disabled=false;
     setStatus("Камера включена");
   } catch(err) {
@@ -115,16 +118,41 @@ function filterLines(raw) {
   }).slice(-2);
 }
 
-function speak(text) {
-  if(!("speechSynthesis" in window)){setStatus("Озвучка не поддерживается");return;}
-  const synth=window.speechSynthesis;
-  synth.cancel();
-  const u=new SpeechSynthesisUtterance(text);
-  u.lang="ru-RU"; u.rate=Number(speed.value); u.volume=Number(volume.value);
-  const voice=synth.getVoices().find(v=>v.lang && v.lang.toLowerCase().startsWith("ru"));
-  if(voice) u.voice=voice;
-  u.onerror=()=>setStatus("Ошибка озвучки");
+function unlockVoice() {
+  if (!("speechSynthesis" in window)) return false;
+  const synth = window.speechSynthesis;
+  // iOS Safari may require speech to be initiated directly from a user gesture.
+  const u = new SpeechSynthesisUtterance(" ");
+  u.lang = "ru-RU";
+  u.volume = 0;
   synth.speak(u);
+  voiceUnlocked = true;
+  return true;
+}
+
+function speak(text) {
+  if (!("speechSynthesis" in window)) { setStatus("Озвучка не поддерживается"); return; }
+  if (!voiceUnlocked) { setStatus("Нажми «Проверить русский голос» для разрешения озвучки"); return; }
+  const synth = window.speechSynthesis;
+  synth.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "ru-RU"; u.rate = Number(speed.value); u.volume = Number(volume.value);
+  const voices = synth.getVoices();
+  const voice = voices.find(v => v.lang && v.lang.toLowerCase() === "ru-ru") ||
+                voices.find(v => v.lang && v.lang.toLowerCase().startsWith("ru"));
+  if (voice) u.voice = voice;
+  u.onstart = () => setStatus("Читаю реплику");
+  u.onend = () => setStatus("Субтитры обнаружены");
+  u.onerror = () => setStatus("Ошибка озвучки — проверь звук iPhone");
+  synth.speak(u);
+}
+
+function similarText(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const shorter = a.length < b.length ? a : b;
+  const longer = a.length < b.length ? b : a;
+  return shorter.length >= 8 && longer.includes(shorter);
 }
 
 function getSourceCrop() {
@@ -145,6 +173,7 @@ function getSourceCrop() {
 
 async function scanFrame() {
   if(!running||busy||video.readyState<2||!video.videoWidth) return;
+  if (video.videoWidth < video.videoHeight) { setStatus("Поверни iPhone горизонтально для съёмки телевизора"); return; }
   busy=true;
   try {
     const c=getSourceCrop();
@@ -167,9 +196,10 @@ async function scanFrame() {
     if(text.length>=3){
       recognized.textContent=text;
       const key=text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu," ").replace(/\s+/g," ").trim();
-      candidateCount=(key===candidate)?candidateCount+1:1;
-      candidate=key;
-      if(candidateCount>=2 && (!repeat.checked || key!==lastSpoken) && Date.now()-lastSpeechAt>1800){
+      candidateCount=similarText(key,candidate)?candidateCount+1:1;
+      // Keep the longer, more complete OCR reading when two consecutive frames are similar.
+      if (!similarText(key,candidate) || key.length >= candidate.length) candidate=key;
+      if(candidateCount>=2 && (!repeat.checked || !similarText(key,lastSpoken)) && Date.now()-lastSpeechAt>1800){
         lastSpoken=key; lastSpeechAt=Date.now(); speak(text);
       }
       setStatus("Субтитры обнаружены");
@@ -185,6 +215,11 @@ async function scanFrame() {
 startBtn.addEventListener("click",startCamera);
 readBtn.addEventListener("click",async()=>{
   try{
+    unlockVoice();
+    if (video.videoWidth && video.videoWidth < video.videoHeight) {
+      alert("Поверни iPhone горизонтально, чтобы камера снимала телевизор без искажений.");
+      return;
+    }
     await initOCR();
     running=true;readBtn.disabled=true;stopBtn.disabled=false;
     setStatus("Ищу субтитры…");
@@ -203,7 +238,17 @@ stopBtn.addEventListener("click",()=>{
   setStatus("Остановлено");
 });
 document.querySelector("#testVoice").addEventListener("click",()=>{
-  speak("Проверка русского голоса. GameVoice готов к работе.");
+  voiceUnlocked = true;
+  if (!("speechSynthesis" in window)) { setStatus("Озвучка не поддерживается"); return; }
+  const synth = window.speechSynthesis;
+  synth.cancel();
+  const u = new SpeechSynthesisUtterance("Проверка русского голоса. GameVoice готов к работе.");
+  u.lang = "ru-RU"; u.rate = Number(speed.value); u.volume = Number(volume.value);
+  const v = synth.getVoices().find(x => x.lang && x.lang.toLowerCase().startsWith("ru"));
+  if (v) u.voice = v;
+  u.onstart = () => setStatus("Русский голос работает");
+  u.onerror = () => setStatus("Не удалось запустить голос");
+  synth.speak(u);
 });
 speed.addEventListener("input",()=>document.querySelector("#speedOut").textContent=Number(speed.value).toFixed(2).replace(".",",")+"×");
 volume.addEventListener("input",()=>document.querySelector("#volumeOut").textContent=Math.round(Number(volume.value)*100)+"%");
